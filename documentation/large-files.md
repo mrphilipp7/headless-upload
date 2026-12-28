@@ -17,7 +17,6 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -31,7 +30,6 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -42,12 +40,12 @@ Files at or below the threshold use the regular `url` endpoint. Larger files use
 
 ## Configuration
 
-| Property          | Type     | Description                                                                              |
-| ----------------- | -------- | ---------------------------------------------------------------------------------------- |
-| `route`           | `string` | Endpoint that receives each chunk.                                                       |
-| `threshold`       | `number` | File size in bytes at which chunking begins.                                             |
-| `chunkSize`       | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`. |
-| `maxChunkRetries` | `number` | Additional attempts for a failed chunk. Defaults to `2`.                                 |
+| Property          | Type     | Description                                                                                                                                                                |
+| ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `route`           | `string` | Endpoint that receives each chunk.                                                                                                                                         |
+| `threshold`       | `number` | File size in bytes at which chunking begins.                                                                                                                               |
+| `chunkSize`       | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`.                                                                                   |
+| `maxChunkRetries` | `number` | **Deprecated in 2.1.0:** use [`retry`](/api#retry) instead. Additional attempts for a failed chunk. Defaults to `2`. When set, it wins over `retry.maxRetries` for chunks. |
 
 All sizes are measured in bytes. For example, `10 * 1024 * 1024` represents 10 MiB.
 
@@ -74,7 +72,7 @@ The final chunk response becomes the `data` value returned by `addFile` or `retr
 
 Progress is reported as the total number of bytes sent across all chunks, not just the current chunk. This means the `uploadProgress` value continues smoothly from one chunk to the next.
 
-If a chunk fails, `useUpload` retries that chunk up to `maxChunkRetries` additional times before marking the upload as failed. Cancellation is not retried. Calling `removeFile` aborts the active request and removes the file from the tracked list.
+If a chunk fails, `useUpload` sends that chunk again before marking the upload as failed. How many times, how long to wait in between, and which errors to retry come from the top-level [`retry`](/api#retry) option, the same one whole-file uploads use. Without `retry`, a chunk is retried right away, for any error, up to `maxChunkRetries` (default `2`) times. Cancellation is not retried. Calling `removeFile` aborts the active request, or the wait before a retry, and removes the file from the tracked list.
 
 Calling `retryUpload` after a chunked upload fails resumes from the chunk that failed — the same `uploadId`, picking up at that `chunkIndex` — rather than starting over. If `chunkSize` or `route` changed since the failure, it starts over under a new `uploadId` instead, since chunks of a different size would corrupt the file. See [Upload Lifecycle](/upload-lifecycle) for the full explanation, including the other case (a page reload mid-upload) that still starts over from scratch.
 

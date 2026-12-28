@@ -185,6 +185,46 @@ describe("useUpload (Vue)", () => {
     expect(error.status).toBe(413);
   });
 
+  test("retry is passed through: a failed upload is retried automatically", async () => {
+    const onUploadError = mock();
+    const { result } = inScope(() =>
+      useUpload<{ ok: true }>(() => ({
+        url: "/api/uploads",
+        retry: { maxRetries: 1, delay: 0 },
+        onUploadError,
+      })),
+    );
+
+    const upload = result.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWith(503, {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+
+    MockXMLHttpRequest.last.respondWith(200, { ok: true });
+    expect(await upload).toEqual({ success: true, data: { ok: true } });
+    expect(result.files.value[0]?.status).toBe("done");
+    expect(onUploadError).not.toHaveBeenCalled();
+  });
+
+  test("disposing the scope cancels an upload waiting to retry", async () => {
+    const { result, dispose } = inScope(() =>
+      useUpload({
+        url: "/api/uploads",
+        retry: { delay: 10_000 },
+      }),
+    );
+
+    const upload = result.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    dispose();
+    expect(((await upload) as { error: Error }).error).toBeInstanceOf(
+      UploadCancelledError,
+    );
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+  });
+
   test("removeFile aborts the upload and drops the file", async () => {
     const { result } = inScope(() => useUpload({ url: "/api/uploads" }));
 

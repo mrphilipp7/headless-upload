@@ -5,8 +5,9 @@ import {
   resolveHeaders,
   type RequestOptions,
 } from "./request-options.js";
+import { chunkRetryPolicy, withRetries } from "./retry.js";
 import { sendRequest, type InFlightRequests } from "./transport.js";
-import type { FileChunking, UploadItem } from "./types.js";
+import type { FileChunking, UploadItem, UploadRetry } from "./types.js";
 
 /**
  * #6: How far a chunked upload got before it failed, by file id, so
@@ -71,6 +72,7 @@ export function getResumePercent(
 export type UploadInChunksOptions = {
   item: UploadItem;
   chunking: FileChunking;
+  retry: UploadRetry | undefined;
   request: RequestOptions;
   inFlight: InFlightRequests;
   resumeState: ChunkResumeState;
@@ -98,6 +100,7 @@ export type UploadInChunksOptions = {
 export async function uploadInChunks<TResponse>({
   item,
   chunking,
+  retry,
   request,
   inFlight,
   resumeState,
@@ -116,7 +119,7 @@ export async function uploadInChunks<TResponse>({
     );
   }
   const totalChunks = Math.ceil(item.file.size / chunkSize);
-  const maxChunkRetries = chunking.maxChunkRetries ?? 2;
+  const retryPolicy = chunkRetryPolicy(retry, chunking);
 
   const resumeFrom = getResumePoint(item, chunking, resumeState);
   // A resume point made with different chunking settings is unusable.
@@ -164,31 +167,32 @@ export async function uploadInChunks<TResponse>({
         isCancelled,
       });
 
-    let attempt = 0;
-    while (true) {
-      try {
-        response = await sendChunk();
-        break;
-      } catch (error) {
-        // A cancellation is intentional — never retry it, propagate immediately.
-        // (No need to record resume progress here: removeFile is the only
-        // way to cancel, and it removes the file from tracking in the same
-        // call, so there's nothing left to resume.)
-        if (error instanceof UploadCancelledError) throw error;
-        if (attempt >= maxChunkRetries) {
-          // #6: out of retries for this chunk — remember where we stopped
-          // (same uploadId, this chunkIndex) so a later retryUpload call
-          // resumes here instead of re-sending every chunk from scratch.
-          resumeState.set(item.id, {
-            uploadId,
-            nextChunkIndex: chunkIndex,
-            chunkSize,
-            route: chunking.route,
-          });
-          throw error;
-        }
-        attempt++;
-      }
+    try {
+      response = await withRetries(sendChunk, {
+        policy: retryPolicy,
+        inFlight,
+        trackingId: item.id,
+        isCancelled,
+        // Progress steps back to where this chunk starts, rather than
+        // holding wherever the failed attempt left off.
+        beforeRetry: () => onProgress((start / item.file.size) * 100),
+      });
+    } catch (error) {
+      // A cancellation is intentional and never retried. No resume point
+      // is needed: removeFile is the only way to cancel, and it removes
+      // the file from tracking in the same call, so there's nothing left
+      // to resume.
+      if (error instanceof UploadCancelledError) throw error;
+      // #6: out of retries for this chunk — remember where we stopped
+      // (same uploadId, this chunkIndex) so a later retryUpload call
+      // resumes here instead of re-sending every chunk from scratch.
+      resumeState.set(item.id, {
+        uploadId,
+        nextChunkIndex: chunkIndex,
+        chunkSize,
+        route: chunking.route,
+      });
+      throw error;
     }
   }
 

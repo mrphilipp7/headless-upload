@@ -161,17 +161,45 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
 
-| Property          | Type     | Description                                                                              |
-| ----------------- | -------- | ---------------------------------------------------------------------------------------- |
-| `route`           | `string` | Endpoint that receives each chunk.                                                       |
-| `threshold`       | `number` | File size in bytes at which chunking begins.                                             |
-| `chunkSize`       | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`. |
-| `maxChunkRetries` | `number` | Additional attempts for a failed chunk. Defaults to `2`.                                 |
+| Property          | Type     | Description                                                                                                                                                            |
+| ----------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `route`           | `string` | Endpoint that receives each chunk.                                                                                                                                     |
+| `threshold`       | `number` | File size in bytes at which chunking begins.                                                                                                                           |
+| `chunkSize`       | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`.                                                                               |
+| `maxChunkRetries` | `number` | **Deprecated in 2.1.0:** use [`retry`](#retry) instead. Additional attempts for a failed chunk. Defaults to `2`. When set, it wins over `retry.maxRetries` for chunks. |
+
+#### `retry`
+
+- **Type:** `UploadRetry`
+- **Optional**
+
+Retries a failed request automatically, waiting between attempts, before the file is marked `error`. It applies to whole-file uploads and to each chunk of a chunked upload. While an upload waits to retry, its `status` stays `uploading`, and `onUploadError` and `onUploadFinish` run only once, for the last attempt. Needs version 2.1.0 or later.
+
+```tsx
+const { addFile } = useUpload({
+  url: "/api/uploads",
+  retry: {
+    maxRetries: 3,
+    delay: ({ attempt }) => 1000 * 2 ** (attempt - 1),
+  },
+});
+```
+
+| Property      | Type                                            | Description                                                                                                                   |
+| ------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `maxRetries`  | `number`                                        | Extra attempts after the first. Defaults to `2`.                                                                              |
+| `delay`       | `number \| ((context: RetryContext) => number)` | Milliseconds to wait before each retry. Defaults to 1 second, doubling after each retry, up to 30 seconds.                    |
+| `shouldRetry` | `(context: RetryContext) => boolean`            | Whether to retry this failure. Defaults to retrying network errors (`XhrRequestError`) and `5xx`, `408`, and `429` responses. |
+
+`RetryContext` is `{ error: Error; attempt: number }`, where `attempt` is `1` for the first retry. A cancellation is never retried. If `shouldRetry` or `delay` throws, the error is reported with `reportError` and the upload is treated as not retryable, or retried without waiting, respectively.
+
+A whole-file retry sends the whole file again, so `uploadProgress` goes back to `0`. A chunk retry sends only that chunk again. Automatic retries don't run `onUploadRetry` or `beforeUpload`; those run for `retryUpload`.
+
+Without `retry`, a failed whole-file upload isn't retried, and a failed chunk is retried right away, for any error, up to `fileChunking.maxChunkRetries` times.
 
 ## Returned values
 

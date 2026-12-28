@@ -116,6 +116,7 @@ export function createUploader<TUploadResponse>(
     const {
       url,
       fileChunking,
+      retry,
       method,
       headers,
       withCredentials,
@@ -129,6 +130,7 @@ export function createUploader<TUploadResponse>(
         item,
         url,
         fileChunking,
+        retry,
         request: { method, headers, withCredentials, fieldName, formFields },
         inFlight,
         resumeState,

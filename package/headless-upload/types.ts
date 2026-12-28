@@ -12,8 +12,37 @@ export type FileChunking = {
   route: string;
   threshold: number;
   chunkSize?: number;
-  /** Extra attempts for a single failed chunk before the upload fails. Defaults to 2. */
+  /**
+   * Extra attempts for a single failed chunk before the upload fails. Defaults to 2.
+   * @deprecated Use the top-level `retry` option, which also covers whole-file
+   * uploads and waits between attempts. When set, this still wins over
+   * `retry.maxRetries` for chunks.
+   */
   maxChunkRetries?: number;
+};
+
+/** What `retry.shouldRetry` and `retry.delay` are called with. */
+export type RetryContext = {
+  /** Why the attempt failed. */
+  error: Error;
+  /** Which retry this would be: 1 for the first retry, 2 for the second, … */
+  attempt: number;
+};
+
+/** Automatic retries for a failed request: a whole-file upload, or one chunk. */
+export type UploadRetry = {
+  /** Extra attempts after the first. Defaults to 2. */
+  maxRetries?: number;
+  /**
+   * Milliseconds to wait before each retry: a number, or a function of the
+   * retry. Defaults to exponential backoff — 1s, 2s, 4s, … capped at 30s.
+   */
+  delay?: number | ((context: RetryContext) => number);
+  /**
+   * Whether to retry this failure. Defaults to retrying network errors and
+   * 5xx, 408, and 429 responses. A cancellation is never retried.
+   */
+  shouldRetry?: (context: RetryContext) => boolean;
 };
 
 /** Outcome of an upload attempt, returned by addFile/retryUpload. */
@@ -86,4 +115,11 @@ export type UploadOptions<TUploadResponse = unknown> = {
   onRemoveFile?: ({ item }: { item: UploadItem }) => void;
   /** Works for users setting up file chunking when splitting up large files into smaller requests */
   fileChunking?: FileChunking;
+  /**
+   * Retries a failed request automatically, waiting between attempts,
+   * before the upload is marked "error". Applies to whole-file uploads and
+   * to each chunk. Without it, whole-file uploads aren't retried and chunks
+   * are retried right away (see fileChunking.maxChunkRetries).
+   */
+  retry?: UploadRetry;
 };
