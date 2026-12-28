@@ -6,6 +6,7 @@ import { getOverallUploadState } from "../package/headless-upload/overall.js";
 import {
   UploadCancelledError,
   useUpload,
+  XhrResponseError,
 } from "../package/headless-upload/index.js";
 import type { UploadOptions } from "../package/headless-upload/index.js";
 import { MockXMLHttpRequest } from "./mock-xhr.js";
@@ -132,7 +133,8 @@ describe("chunk resume only reuses matching chunking settings", () => {
   ): Promise<string> {
     const upload = uploader.addFile(makeFile(12));
     MockXMLHttpRequest.last.respondWith(200, {});
-    await Promise.resolve();
+    // Let the next chunk's request open, however many promise hops it takes.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     MockXMLHttpRequest.last.respondWithNetworkError();
     await upload;
     return uploader.getFiles()[0]!.id;
@@ -304,5 +306,303 @@ describe("useUpload under React Strict Mode", () => {
     expect((outcome as { error: Error }).error).toBeInstanceOf(
       UploadCancelledError,
     );
+  });
+});
+
+// #10: the shared retry option, for whole-file uploads and each chunk.
+describe("automatic retry (retry option)", () => {
+  /** Waits ms (default: one macrotask), so every pending promise hop runs. */
+  const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const chunked = { route: "/api/chunks", threshold: 10, chunkSize: 5 };
+
+  test("without retry, a failed whole-file upload isn't retried", async () => {
+    const uploader = createUploader(() => ({ url: "/api/uploads" }));
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    expect((await upload).success).toBe(false);
+    await tick();
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+  });
+
+  test("retries a whole-file upload until it succeeds, without reporting the failures", async () => {
+    const onUploadError = mock();
+    const onUploadFinish = mock();
+    const uploader = createUploader<{ ok: true }>(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 2, delay: 0 },
+      onUploadError,
+      onUploadFinish,
+    }));
+
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.emitUploadProgress(100);
+    MockXMLHttpRequest.last.respondWith(503, {});
+    await tick();
+
+    // The whole file goes again, so progress starts over.
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+    expect(uploader.getFiles()[0]).toMatchObject({
+      status: "uploading",
+      uploadProgress: 0,
+    });
+
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+    MockXMLHttpRequest.last.respondWith(200, { ok: true });
+
+    expect(await upload).toEqual({ success: true, data: { ok: true } });
+    expect(MockXMLHttpRequest.instances).toHaveLength(3);
+    expect(uploader.getFiles()[0]?.status).toBe("done");
+    expect(onUploadError).not.toHaveBeenCalled();
+    expect(onUploadFinish).toHaveBeenCalledTimes(1);
+  });
+
+  test("fails with the last error once maxRetries is used up", async () => {
+    const onUploadError = mock();
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 1, delay: 0 },
+      onUploadError,
+    }));
+
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+    MockXMLHttpRequest.last.respondWith(500, { message: "down" });
+
+    const result = await upload;
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+    expect(result.success).toBe(false);
+    const error = (result as { error: Error }).error as XhrResponseError;
+    expect(error).toBeInstanceOf(XhrResponseError);
+    expect(error.status).toBe(500);
+    expect(uploader.getFiles()[0]?.status).toBe("error");
+    expect(onUploadError).toHaveBeenCalledTimes(1);
+  });
+
+  test("maxRetries defaults to 2", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { delay: 0 },
+    }));
+    const upload = uploader.addFile(makeFile());
+    for (let i = 0; i < 3; i++) {
+      MockXMLHttpRequest.last.respondWithNetworkError();
+      await tick();
+    }
+    expect((await upload).success).toBe(false);
+    expect(MockXMLHttpRequest.instances).toHaveLength(3);
+  });
+
+  test("by default, retries 5xx, 408, 429 and network errors, but not other 4xx or unreadable 2xx", async () => {
+    const attempts = async (respond: (xhr: MockXMLHttpRequest) => void) => {
+      MockXMLHttpRequest.reset();
+      const uploader = createUploader(() => ({
+        url: "/api/uploads",
+        retry: { maxRetries: 1, delay: 0 },
+      }));
+      const upload = uploader.addFile(makeFile());
+      respond(MockXMLHttpRequest.last);
+      await tick();
+      const count = MockXMLHttpRequest.instances.length;
+      MockXMLHttpRequest.last.respondWith(200, {});
+      await upload;
+      return count;
+    };
+
+    expect(await attempts((x) => x.respondWithNetworkError())).toBe(2);
+    expect(await attempts((x) => x.respondWith(502, {}))).toBe(2);
+    expect(await attempts((x) => x.respondWith(408, {}))).toBe(2);
+    expect(await attempts((x) => x.respondWith(429, {}))).toBe(2);
+    expect(await attempts((x) => x.respondWith(401, {}))).toBe(1);
+    expect(await attempts((x) => x.respondWith(413, {}))).toBe(1);
+    expect(await attempts((x) => x.respondWithRaw(200, "not json"))).toBe(1);
+  });
+
+  test("shouldRetry decides instead, and gets the error and attempt", async () => {
+    const shouldRetry = mock(() => true);
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 1, delay: 0, shouldRetry },
+    }));
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWith(401, {});
+    await tick();
+    MockXMLHttpRequest.last.respondWith(200, {});
+
+    expect((await upload).success).toBe(true);
+    expect(shouldRetry).toHaveBeenCalledTimes(1);
+    const [context] = shouldRetry.mock.calls[0] as unknown as [
+      { error: XhrResponseError; attempt: number },
+    ];
+    expect(context.attempt).toBe(1);
+    expect(context.error.status).toBe(401);
+  });
+
+  test("waits delay milliseconds before each retry, called with the attempt", async () => {
+    const delay = mock(({ attempt }: { attempt: number }) => attempt * 20);
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 2, delay },
+    }));
+    const upload = uploader.addFile(makeFile());
+
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick(5);
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+    await tick(30);
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick(25);
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+    await tick(30);
+    expect(MockXMLHttpRequest.instances).toHaveLength(3);
+
+    MockXMLHttpRequest.last.respondWith(200, {});
+    expect((await upload).success).toBe(true);
+    expect(delay.mock.calls.map(([c]) => c.attempt)).toEqual([1, 2]);
+  });
+
+  test("a delay that's negative or NaN means no wait", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 2, delay: () => Number.NaN },
+    }));
+    void uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+  });
+
+  test("removeFile during the wait cancels the retry right away", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 2, delay: 10_000 },
+    }));
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+
+    uploader.removeFile(uploader.getFiles()[0]!.id);
+    const result = await upload;
+    expect((result as { error: Error }).error).toBeInstanceOf(
+      UploadCancelledError,
+    );
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+  });
+
+  test("abortAll during the wait cancels the retry right away", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 2, delay: 10_000 },
+    }));
+    const upload = uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+
+    uploader.abortAll();
+    const result = await upload;
+    expect((result as { error: Error }).error).toBeInstanceOf(
+      UploadCancelledError,
+    );
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+  });
+
+  test("a throwing shouldRetry is reported and the upload fails with its own error", async () => {
+    const originalReportError = globalThis.reportError;
+    const reportError = mock();
+    globalThis.reportError = reportError;
+    try {
+      const bug = new Error("bug in shouldRetry");
+      const uploader = createUploader(() => ({
+        url: "/api/uploads",
+        retry: {
+          delay: 0,
+          shouldRetry: () => {
+            throw bug;
+          },
+        },
+      }));
+      const upload = uploader.addFile(makeFile());
+      MockXMLHttpRequest.last.respondWith(503, {});
+
+      const result = await upload;
+      expect((result as { error: Error }).error).toBeInstanceOf(
+        XhrResponseError,
+      );
+      expect(reportError).toHaveBeenCalledWith(bug);
+      expect(MockXMLHttpRequest.instances).toHaveLength(1);
+    } finally {
+      globalThis.reportError = originalReportError;
+    }
+  });
+
+  test("chunks use retry too: waiting, shouldRetry, and maxRetries", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      fileChunking: chunked,
+      retry: { maxRetries: 1, delay: 20 },
+    }));
+    const upload = uploader.addFile(makeFile(12));
+    MockXMLHttpRequest.last.respondWith(200, {});
+    await tick();
+
+    // Chunk 1 fails: progress steps back to where it starts, then a wait.
+    MockXMLHttpRequest.last.emitUploadProgress(80);
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick(5);
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+    await tick(30);
+    expect(MockXMLHttpRequest.instances).toHaveLength(3);
+    expect(MockXMLHttpRequest.last.body?.get("chunkIndex")).toBe("1");
+    expect(uploader.getFiles()[0]?.uploadProgress).toBe(42);
+
+    // A 4xx isn't retried by default, and the resume point is kept.
+    MockXMLHttpRequest.last.respondWith(400, {});
+    expect((await upload).success).toBe(false);
+    expect(MockXMLHttpRequest.instances).toHaveLength(3);
+
+    void uploader.retryUpload(uploader.getFiles()[0]!.id);
+    expect(MockXMLHttpRequest.last.body?.get("chunkIndex")).toBe("1");
+  });
+
+  test("the deprecated maxChunkRetries still wins over retry.maxRetries for chunks", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      fileChunking: { ...chunked, maxChunkRetries: 0 },
+      retry: { maxRetries: 3, delay: 0 },
+    }));
+    const upload = uploader.addFile(makeFile(12));
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    expect((await upload).success).toBe(false);
+    expect(MockXMLHttpRequest.instances).toHaveLength(1);
+  });
+
+  test("without retry, chunks still retry right away, for any error", async () => {
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      fileChunking: { ...chunked, maxChunkRetries: 1 },
+    }));
+    void uploader.addFile(makeFile(12));
+    MockXMLHttpRequest.last.respondWith(400, {});
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(MockXMLHttpRequest.instances).toHaveLength(2);
+  });
+
+  test("formFields runs again for each retry", async () => {
+    const formFields = mock(() => ({ token: "t" }));
+    const uploader = createUploader(() => ({
+      url: "/api/uploads",
+      retry: { maxRetries: 1, delay: 0 },
+      formFields,
+    }));
+    void uploader.addFile(makeFile());
+    MockXMLHttpRequest.last.respondWithNetworkError();
+    await tick();
+    expect(formFields).toHaveBeenCalledTimes(2);
   });
 });

@@ -128,7 +128,6 @@ const { addFile } = useUpload({
     route: "/upload/chunk",
     threshold: 100 * 1024 * 1024,
     chunkSize: 10 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```

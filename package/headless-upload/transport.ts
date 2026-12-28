@@ -5,8 +5,11 @@ import {
 } from "./errors.js";
 import type { UploadHeaders } from "./types.js";
 
-/** In-flight requests by file id, so removeFile/unmount can abort them. */
-export type InFlightRequests = Map<string, XMLHttpRequest>;
+/**
+ * What's in progress for each file, by file id, so removeFile/unmount can
+ * abort it: the current request, or a wait before a retry (#10).
+ */
+export type InFlightRequests = Map<string, { abort: () => void }>;
 
 export type SendRequestOptions = {
   /** Where the request is tracked while in flight (one entry per file). */

@@ -376,47 +376,20 @@ function handleFileChange(event: Event) {
 
 ## Retry automatically with backoff
 
-Call `retryUpload` from `onUploadError`, waiting longer after each failure: 1 second, then 2, then 4. Only network errors and server errors (`5xx`) are retried; a cancellation, a `beforeUpload` rejection, or a client error like `401` is left alone:
+Set the `retry` option to send a failed upload again before it's marked `error`, waiting longer after each failure. This retries up to 4 times, waiting about 1 second, then 2, 4, and 8, plus a random extra of up to half a second so many clients don't all retry at the same moment:
 
 ::: code-group
 
 ```tsx [React]
-import { useEffect, useRef } from "react";
-import { useUpload, XhrRequestError, XhrResponseError } from "headless-upload";
-
-const MAX_RETRIES = 3;
+import { useUpload } from "headless-upload";
 
 export function AutoRetryUpload() {
-  const attempts = useRef(new Map<string, number>());
-  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
-
-  // Don't start a retry after the component is gone.
-  useEffect(() => {
-    const pending = timers.current;
-    return () => pending.forEach(clearTimeout);
-  }, []);
-
-  const uploader = useUpload({
+  const { files, addFile } = useUpload({
     url: "/api/uploads",
-    onUploadError: ({ item, error }) => {
-      const retryable =
-        error instanceof XhrRequestError ||
-        (error instanceof XhrResponseError && error.status >= 500);
-      const attempt = attempts.current.get(item.id) ?? 0;
-      if (!retryable || attempt >= MAX_RETRIES) return;
-
-      attempts.current.set(item.id, attempt + 1);
-      const timer = setTimeout(
-        () => {
-          timers.current.delete(timer);
-          void uploader.retryUpload(item.id);
-        },
-        1000 * 2 ** attempt,
-      );
-      timers.current.add(timer);
+    retry: {
+      maxRetries: 4,
+      delay: ({ attempt }) => 1000 * 2 ** (attempt - 1) + Math.random() * 500,
     },
-    onUploadSuccess: ({ item }) => attempts.current.delete(item.id),
-    onRemoveFile: ({ item }) => attempts.current.delete(item.id),
   });
 
   return (
@@ -425,10 +398,10 @@ export function AutoRetryUpload() {
         type="file"
         onChange={(event) => {
           const file = event.target.files?.[0];
-          if (file) uploader.addFile(file);
+          if (file) addFile(file);
         }}
       />
-      {uploader.files.map((item) => (
+      {files.map((item) => (
         <p key={item.id}>
           {item.file.name}: {item.status}
         </p>
@@ -440,43 +413,15 @@ export function AutoRetryUpload() {
 
 ```vue [Vue]
 <script setup lang="ts">
-import { onBeforeUnmount } from "vue";
-import {
-  useUpload,
-  XhrRequestError,
-  XhrResponseError,
-} from "headless-upload/vue";
+import { useUpload } from "headless-upload/vue";
 
-const MAX_RETRIES = 3;
-const attempts = new Map<string, number>();
-const timers = new Set<ReturnType<typeof setTimeout>>();
-
-// Don't start a retry after the component is gone.
-onBeforeUnmount(() => timers.forEach(clearTimeout));
-
-const uploader = useUpload({
+const { files, addFile } = useUpload({
   url: "/api/uploads",
-  onUploadError: ({ item, error }) => {
-    const retryable =
-      error instanceof XhrRequestError ||
-      (error instanceof XhrResponseError && error.status >= 500);
-    const attempt = attempts.get(item.id) ?? 0;
-    if (!retryable || attempt >= MAX_RETRIES) return;
-
-    attempts.set(item.id, attempt + 1);
-    const timer = setTimeout(
-      () => {
-        timers.delete(timer);
-        void uploader.retryUpload(item.id);
-      },
-      1000 * 2 ** attempt,
-    );
-    timers.add(timer);
+  retry: {
+    maxRetries: 4,
+    delay: ({ attempt }) => 1000 * 2 ** (attempt - 1) + Math.random() * 500,
   },
-  onUploadSuccess: ({ item }) => attempts.delete(item.id),
-  onRemoveFile: ({ item }) => attempts.delete(item.id),
 });
-const { files, addFile } = uploader;
 
 function handleFileChange(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0];
@@ -494,7 +439,7 @@ function handleFileChange(event: Event) {
 
 :::
 
-Client errors like `401 Unauthorized` or `413 Payload Too Large` aren't retried, since they'd fail the same way again. For chunked uploads, each chunk is already retried on its own (`fileChunking.maxChunkRetries`) before the upload fails, and `retryUpload` resumes from the failed chunk. This recipe needs version 0.7.0 or later.
+The file stays `uploading` between attempts, and `onUploadError` runs only if the last attempt fails. Network errors and `5xx`, `408`, and `429` responses are retried. Client errors like `401 Unauthorized` or `413 Payload Too Large` aren't, since they'd fail the same way again; pass `retry.shouldRetry` to decide differently. For chunked uploads, the same option retries each chunk on its own, and a later `retryUpload` resumes from the failed chunk. See [`retry`](/api#retry) for every setting. This recipe needs version 2.1.0 or later. Before that, call `retryUpload` from `onUploadError` after a `setTimeout`.
 
 ## Disable submit until uploads finish
 

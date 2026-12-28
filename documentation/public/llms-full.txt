@@ -490,47 +490,20 @@ function handleFileChange(event: Event) {
 
 ## Retry automatically with backoff
 
-Call `retryUpload` from `onUploadError`, waiting longer after each failure: 1 second, then 2, then 4. Only network errors and server errors (`5xx`) are retried; a cancellation, a `beforeUpload` rejection, or a client error like `401` is left alone:
+Set the `retry` option to send a failed upload again before it's marked `error`, waiting longer after each failure. This retries up to 4 times, waiting about 1 second, then 2, 4, and 8, plus a random extra of up to half a second so many clients don't all retry at the same moment:
 
 ::: code-group
 
 ```tsx [React]
-import { useEffect, useRef } from "react";
-import { useUpload, XhrRequestError, XhrResponseError } from "headless-upload";
-
-const MAX_RETRIES = 3;
+import { useUpload } from "headless-upload";
 
 export function AutoRetryUpload() {
-  const attempts = useRef(new Map<string, number>());
-  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
-
-  // Don't start a retry after the component is gone.
-  useEffect(() => {
-    const pending = timers.current;
-    return () => pending.forEach(clearTimeout);
-  }, []);
-
-  const uploader = useUpload({
+  const { files, addFile } = useUpload({
     url: "/api/uploads",
-    onUploadError: ({ item, error }) => {
-      const retryable =
-        error instanceof XhrRequestError ||
-        (error instanceof XhrResponseError && error.status >= 500);
-      const attempt = attempts.current.get(item.id) ?? 0;
-      if (!retryable || attempt >= MAX_RETRIES) return;
-
-      attempts.current.set(item.id, attempt + 1);
-      const timer = setTimeout(
-        () => {
-          timers.current.delete(timer);
-          void uploader.retryUpload(item.id);
-        },
-        1000 * 2 ** attempt,
-      );
-      timers.current.add(timer);
+    retry: {
+      maxRetries: 4,
+      delay: ({ attempt }) => 1000 * 2 ** (attempt - 1) + Math.random() * 500,
     },
-    onUploadSuccess: ({ item }) => attempts.current.delete(item.id),
-    onRemoveFile: ({ item }) => attempts.current.delete(item.id),
   });
 
   return (
@@ -539,10 +512,10 @@ export function AutoRetryUpload() {
         type="file"
         onChange={(event) => {
           const file = event.target.files?.[0];
-          if (file) uploader.addFile(file);
+          if (file) addFile(file);
         }}
       />
-      {uploader.files.map((item) => (
+      {files.map((item) => (
         <p key={item.id}>
           {item.file.name}: {item.status}
         </p>
@@ -554,39 +527,15 @@ export function AutoRetryUpload() {
 
 ```vue [Vue]
 <script setup lang="ts">
-import { onBeforeUnmount } from "vue";
-import { useUpload, XhrRequestError, XhrResponseError } from "headless-upload/vue";
+import { useUpload } from "headless-upload/vue";
 
-const MAX_RETRIES = 3;
-const attempts = new Map<string, number>();
-const timers = new Set<ReturnType<typeof setTimeout>>();
-
-// Don't start a retry after the component is gone.
-onBeforeUnmount(() => timers.forEach(clearTimeout));
-
-const uploader = useUpload({
+const { files, addFile } = useUpload({
   url: "/api/uploads",
-  onUploadError: ({ item, error }) => {
-    const retryable =
-      error instanceof XhrRequestError ||
-      (error instanceof XhrResponseError && error.status >= 500);
-    const attempt = attempts.get(item.id) ?? 0;
-    if (!retryable || attempt >= MAX_RETRIES) return;
-
-    attempts.set(item.id, attempt + 1);
-    const timer = setTimeout(
-      () => {
-        timers.delete(timer);
-        void uploader.retryUpload(item.id);
-      },
-      1000 * 2 ** attempt,
-    );
-    timers.add(timer);
+  retry: {
+    maxRetries: 4,
+    delay: ({ attempt }) => 1000 * 2 ** (attempt - 1) + Math.random() * 500,
   },
-  onUploadSuccess: ({ item }) => attempts.delete(item.id),
-  onRemoveFile: ({ item }) => attempts.delete(item.id),
 });
-const { files, addFile } = uploader;
 
 function handleFileChange(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0];
@@ -604,7 +553,7 @@ function handleFileChange(event: Event) {
 
 :::
 
-Client errors like `401 Unauthorized` or `413 Payload Too Large` aren't retried, since they'd fail the same way again. For chunked uploads, each chunk is already retried on its own (`fileChunking.maxChunkRetries`) before the upload fails, and `retryUpload` resumes from the failed chunk. This recipe needs version 0.7.0 or later.
+The file stays `uploading` between attempts, and `onUploadError` runs only if the last attempt fails. Network errors and `5xx`, `408`, and `429` responses are retried. Client errors like `401 Unauthorized` or `413 Payload Too Large` aren't, since they'd fail the same way again; pass `retry.shouldRetry` to decide differently. For chunked uploads, the same option retries each chunk on its own, and a later `retryUpload` resumes from the failed chunk. This recipe needs version 2.1.0 or later. Before that, call `retryUpload` from `onUploadError` after a `setTimeout`.
 
 ## Disable submit until uploads finish
 
@@ -1126,7 +1075,6 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -1136,7 +1084,36 @@ const { addFile } = useUpload({
 | `route` | `string` | Endpoint that receives each chunk. |
 | `threshold` | `number` | File size in bytes at which chunking begins. |
 | `chunkSize` | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`. |
-| `maxChunkRetries` | `number` | Additional attempts for a failed chunk. Defaults to `2`. |
+| `maxChunkRetries` | `number` | **Deprecated in 2.1.0:** use `retry` instead. Additional attempts for a failed chunk. Defaults to `2`. When set, it wins over `retry.maxRetries` for chunks. |
+
+#### `retry`
+
+- **Type:** `UploadRetry`
+- **Optional**
+
+Retries a failed request automatically, waiting between attempts, before the file is marked `error`. It applies to whole-file uploads and to each chunk of a chunked upload. While an upload waits to retry, its `status` stays `uploading`, and `onUploadError` and `onUploadFinish` run only once, for the last attempt. Needs version 2.1.0 or later.
+
+```tsx
+const { addFile } = useUpload({
+  url: "/api/uploads",
+  retry: {
+    maxRetries: 3,
+    delay: ({ attempt }) => 1000 * 2 ** (attempt - 1),
+  },
+});
+```
+
+| Property | Type | Description |
+| --- | --- | --- |
+| `maxRetries` | `number` | Extra attempts after the first. Defaults to `2`. |
+| `delay` | `number \| ((context: RetryContext) => number)` | Milliseconds to wait before each retry. Defaults to 1 second, doubling after each retry, up to 30 seconds. |
+| `shouldRetry` | `(context: RetryContext) => boolean` | Whether to retry this failure. Defaults to retrying network errors (`XhrRequestError`) and `5xx`, `408`, and `429` responses. |
+
+`RetryContext` is `{ error: Error; attempt: number }`, where `attempt` is `1` for the first retry. A cancellation is never retried. If `shouldRetry` or `delay` throws, the error is reported with `reportError` and the upload is treated as not retryable, or retried without waiting, respectively.
+
+A whole-file retry sends the whole file again, so `uploadProgress` goes back to `0`. A chunk retry sends only that chunk again. Automatic retries don't run `onUploadRetry` or `beforeUpload`; those run for `retryUpload`.
+
+Without `retry`, a failed whole-file upload isn't retried, and a failed chunk is retried right away, for any error, up to `fileChunking.maxChunkRetries` times.
 
 ## Returned values
 
@@ -1396,8 +1373,13 @@ On a successful upload the callbacks fire as `beforeUpload`, then `onUploadSucce
 | `uploading` / `processing` | `done` | The server responds with a `2xx` status |
 | `uploading` / `processing` | `error` | A network error, a non-`2xx` response, a `beforeUpload`/`onUploadRetry` rejection, or a cancellation |
 | `error` | `uploading` | `retryUpload(id)` is called |
+| `processing` | `uploading` | An automatic retry (the `retry` option) sends the whole file again |
 
 `idle` exists as a type but isn't a state you'll ever observe in `files` — every file is already `uploading` by the time `addFile` adds it to the list. `done` and `error` are terminal: the only way out of `error` is `retryUpload`, and there's no way out of `done` at all.
+
+## Automatic retries
+
+With the `retry` option, a failed request is sent again before the file's `status` changes. The file stays `uploading` while it waits and while the retry runs, and `onUploadError`, `onUploadFinish`, and the result `addFile`/`retryUpload` resolve with reflect only the last attempt. `onUploadRetry` and `beforeUpload` don't run for automatic retries; they run for `retryUpload`. Calling `removeFile` or unmounting during the wait cancels it right away, and no more requests are sent. This needs version 2.1.0 or later.
 
 ## How callbacks behave
 
@@ -1409,13 +1391,13 @@ Before 0.6.0, `item` was the file as it was when the upload started (so `onUploa
 
 ## When a chunk fails
 
-Each chunk is retried independently, up to `fileChunking.maxChunkRetries` (default `2`) additional attempts, reusing the same `uploadId` and `chunkIndex` — earlier, already-succeeded chunks are not re-sent.
+Each chunk is retried independently, reusing the same `uploadId` and `chunkIndex` — earlier, already-succeeded chunks are not re-sent. With the `retry` option set, a chunk is retried up to `retry.maxRetries` times, waiting between attempts, for the errors `retry.shouldRetry` accepts. Without it, a chunk is retried right away, for any error, up to `fileChunking.maxChunkRetries` (default `2`) additional attempts.
 
 Once a chunk exhausts its retries, the entire upload fails: `status` becomes `"error"`, `onUploadError` fires with the underlying error, and no later chunks are attempted. There's no partial-success state — a file is either fully `done` or it's `error`, even if 9 of 10 chunks made it through. A later `retryUpload` call can pick up from exactly this point — see below.
 
 ## Cancelling mid-upload
 
-Only one request is ever in flight per file at a time — for a chunked upload, that's whichever chunk is currently sending. Calling `removeFile(id)` (or unmounting the component, which aborts everything still in flight) aborts that request immediately.
+Only one request is ever in flight per file at a time — for a chunked upload, that's whichever chunk is currently sending. Calling `removeFile(id)` (or unmounting the component, which aborts everything still in flight) aborts that request immediately. If the file is waiting for an automatic retry instead, the wait is cancelled and no more requests are sent.
 
 A cancellation is never retried, even if the chunk still has retry attempts left — it's treated as intentional and propagates straight through as an `UploadCancelledError`, without pausing at intermediate chunks either. `removeFile` also removes the item from `files` in the same call, so by the time `onUploadError`/`onUploadFinish` fire for the cancellation, the file is already gone from the tracked list — don't rely on reading it back out of `files` from inside those callbacks.
 
@@ -1462,7 +1444,6 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -1476,7 +1457,6 @@ const { addFile } = useUpload({
     route: "/api/uploads/chunks",
     threshold: 10 * 1024 * 1024,
     chunkSize: 5 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -1492,7 +1472,7 @@ Files at or below the threshold use the regular `url` endpoint. Larger files use
 | `route` | `string` | Endpoint that receives each chunk. |
 | `threshold` | `number` | File size in bytes at which chunking begins. |
 | `chunkSize` | `number` | Size of each chunk in bytes. Defaults to `threshold`, so set it when `threshold` is `0`. |
-| `maxChunkRetries` | `number` | Additional attempts for a failed chunk. Defaults to `2`. |
+| `maxChunkRetries` | `number` | **Deprecated in 2.1.0:** use `retry` instead. Additional attempts for a failed chunk. Defaults to `2`. When set, it wins over `retry.maxRetries` for chunks. |
 
 All sizes are measured in bytes. For example, `10 * 1024 * 1024` represents 10 MiB.
 
@@ -1519,7 +1499,7 @@ The final chunk response becomes the `data` value returned by `addFile` or `retr
 
 Progress is reported as the total number of bytes sent across all chunks, not just the current chunk. This means the `uploadProgress` value continues smoothly from one chunk to the next.
 
-If a chunk fails, `useUpload` retries that chunk up to `maxChunkRetries` additional times before marking the upload as failed. Cancellation is not retried. Calling `removeFile` aborts the active request and removes the file from the tracked list.
+If a chunk fails, `useUpload` sends that chunk again before marking the upload as failed. How many times, how long to wait in between, and which errors to retry come from the top-level `retry` option, the same one whole-file uploads use. Without `retry`, a chunk is retried right away, for any error, up to `maxChunkRetries` (default `2`) times. Cancellation is not retried. Calling `removeFile` aborts the active request, or the wait before a retry, and removes the file from the tracked list.
 
 Calling `retryUpload` after a chunked upload fails resumes from the chunk that failed — the same `uploadId`, picking up at that `chunkIndex` — rather than starting over. If `chunkSize` or `route` changed since the failure, it starts over under a new `uploadId` instead, since chunks of a different size would corrupt the file. See Upload Lifecycle for the full explanation, including the other case (a page reload mid-upload) that still starts over from scratch.
 
@@ -1804,7 +1784,6 @@ const { addFile } = useUpload({
     route: "/upload/chunk",
     threshold: 100 * 1024 * 1024,
     chunkSize: 10 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -2015,7 +1994,6 @@ const { addFile } = useUpload({
     route: "/api/upload/chunk",
     threshold: 100 * 1024 * 1024,
     chunkSize: 10 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -2275,7 +2253,6 @@ const { addFile } = useUpload({
     route: "/api/upload/chunk",
     threshold: 100 * 1024 * 1024,
     chunkSize: 10 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
@@ -2524,7 +2501,6 @@ const { addFile } = useUpload({
     route: "/upload/chunk",
     threshold: 100 * 1024 * 1024,
     chunkSize: 10 * 1024 * 1024,
-    maxChunkRetries: 2,
   },
 });
 ```
